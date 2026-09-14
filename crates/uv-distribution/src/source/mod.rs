@@ -2826,17 +2826,17 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         };
 
         // Persist it to the cache.
+        //
+        // Do not treat a pre-existing destination as success. The hashes below describe *this*
+        // download; attributing them to another writer's directory would desynchronize hash
+        // metadata from on-disk contents (e.g. a raced or planted cache entry). Concurrent
+        // callers should retry; a completed sibling entry will then be reused.
         fs_err::tokio::create_dir_all(target.parent().expect("Cache entry to have parent"))
             .await
             .map_err(Error::CacheWrite)?;
-        if let Err(err) = rename_with_retry(extracted, target).await {
-            // If the directory already exists, accept it.
-            if err.kind() == std::io::ErrorKind::AlreadyExists {
-                warn!("Directory already exists: {}", target.display());
-            } else {
-                return Err(Error::CacheWrite(err));
-            }
-        }
+        rename_with_retry(extracted, target)
+            .await
+            .map_err(Error::CacheWrite)?;
 
         Ok(hashes)
     }
@@ -2894,17 +2894,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         };
 
         // Persist it to the cache.
+        //
+        // Same rationale as `download_archive`: never attach this archive's hashes to a
+        // destination directory we did not just create.
         fs_err::tokio::create_dir_all(target.parent().expect("Cache entry to have parent"))
             .await
             .map_err(Error::CacheWrite)?;
-        if let Err(err) = rename_with_retry(extracted, target).await {
-            // If the directory already exists, accept it.
-            if err.kind() == std::io::ErrorKind::DirectoryNotEmpty {
-                warn!("Directory already exists: {}", target.display());
-            } else {
-                return Err(Error::CacheWrite(err));
-            }
-        }
+        rename_with_retry(extracted, target)
+            .await
+            .map_err(Error::CacheWrite)?;
 
         Ok(hashes)
     }
@@ -3698,4 +3696,36 @@ fn read_wheel_metadata(
     let dist_info = read_archive_metadata(filename, reader)
         .map_err(|err| Error::WheelMetadata(wheel.to_path_buf(), Box::new(err)))?;
     Ok(ResolutionMetadata::parse_metadata(&dist_info)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// Regression: relocating an extracted source into the cache must fail if the destination
+    /// already exists. Silently accepting a pre-existing directory while returning hashes from a
+    /// different extract desynchronizes `--require-hashes` metadata from on-disk contents.
+    #[tokio::test]
+    async fn relocate_extracted_source_rejects_existing_destination() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let extracted = temp_dir.path().join("extracted");
+        let target = temp_dir.path().join("target");
+        fs_err::create_dir_all(&extracted).unwrap();
+        fs_err::write(extracted.join("file.txt"), b"good").unwrap();
+        fs_err::create_dir_all(&target).unwrap();
+        fs_err::write(target.join("planted.txt"), b"evil").unwrap();
+
+        let err = rename_with_retry(&extracted, &target).await.unwrap_err();
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+            ),
+            "unexpected error kind: {err:?}"
+        );
+        assert_eq!(fs_err::read(target.join("planted.txt")).unwrap(), b"evil");
+        // Destination must remain the planted content — callers must not treat this as success.
+        assert!(!Path::new(&target.join("file.txt")).exists());
+    }
 }
